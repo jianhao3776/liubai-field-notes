@@ -1,0 +1,14 @@
+{
+  "siteTitle": "留白",
+  "englishTitle": "FIELD NOTES",
+  "tagline": "在技术的速度里，保留思考的慢。",
+  "description": "一份关于产品、技术与日常观察的个人刊物。记录尚未定型的想法，也记录它们如何慢慢长出形状。",
+  "about": [
+    "这里不追逐完整答案。留白是一份持续更新的个人刊物，收集产品、技术、创作与日常生活里值得多看一眼的东西。",
+    "我更关心一个想法如何被说清楚，一件工具如何改变人的动作，以及我们怎样在效率之外保留判断。文章是阶段性的路标，不是结论。",
+    "如果某篇文字让你产生了新的问题，它就完成了自己的工作。"
+  ],
+  "githubRepository": "jianhao3776/liubai-field-notes",
+  "contactLabel": "在 GitHub 留言",
+  "contactUrl": "https://github.com/jianhao3776/liubai-field-notes/issues"
+}
