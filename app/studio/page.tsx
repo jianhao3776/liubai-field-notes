@@ -1,6 +1,6 @@
 import { requireChatGPTUser, chatGPTSignOutPath } from "@/app/chatgpt-auth";
 import Link from "next/link";
-import { claimOrAuthorizeOwner, getSiteSettings, getStudioStats, listStudioPosts } from "@/db/blog";
+import { authorizeConfiguredOwner, getSiteSettings, getStudioStats, listStudioPosts } from "@/db/blog";
 import { StudioApp } from "./StudioApp";
 import "./studio.css";
 
@@ -8,7 +8,7 @@ export const dynamic = "force-dynamic";
 
 async function StudioGate() {
   const user = await requireChatGPTUser("/studio");
-  const allowed = await claimOrAuthorizeOwner(user.userId, user.email);
+  const allowed = await authorizeConfiguredOwner(user.userId, user.email);
   if (!allowed) {
     return (
       <main className="studio-access-denied">

@@ -8,7 +8,7 @@
 - D1 持久化内容模型：文章、站点资料、所有者身份、邮件订阅
 - 写作台：文章新建、编辑、删除、草稿、定时发布、归档、精选与封面色彩
 - 站点设置：中英文站名、主张、介绍、About 正文与联系邮箱
-- 服务端保护：ChatGPT 登录 + 首位所有者认领，所有写操作再次校验身份
+- 服务端保护：ChatGPT 登录 + 运行时锁定唯一所有者，所有写操作再次校验身份
 - Markdown 安全渲染、RSS、动态 Open Graph / X 分享卡、SEO 字段
 - 三篇可在后台继续编辑的初始文章
 
@@ -37,14 +37,14 @@ npm run db:generate
 npm run build
 npm run lint
 npx tsc --noEmit
-node --test tests/rendered-html.test.mjs
+node --test tests/*.test.mjs
 ```
 
 ## 后台所有权
 
-`/studio` 使用托管平台负责的 ChatGPT 登录。数据库第一次收到已登录访问时，会原子地把该用户记录为站点所有者；此后的页面和 API 只接受同一用户。
+`/studio` 使用托管平台负责的 ChatGPT 登录。生产环境必须设置 `STUDIO_OWNER_USER_ID`，并可选设置 `STUDIO_OWNER_EMAIL`。页面和所有写入 API 只接受该用户；若没有配置所有者，后台会默认拒绝所有访问，避免公开部署时被首位访客抢占。
 
-新部署建议先保持私有，站点创建者首次打开 `/studio` 完成所有者认领后，再根据需要调整公开访问策略。公开文章不要求登录。
+这些值只保存在托管平台的运行时环境中，不会写入 GitHub。公开文章不要求登录。
 
 ## 内容模型与迁移
 

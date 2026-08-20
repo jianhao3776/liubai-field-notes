@@ -1,4 +1,9 @@
 import { defaultSettings, fallbackPosts } from "@/lib/fallback-content";
+import {
+  getConfiguredStudioOwner,
+  isConfiguredStudioOwner,
+  type StudioOwnerEnvironment,
+} from "@/lib/studio-owner";
 import type {
   BlogPost,
   CoverTone,
@@ -9,6 +14,9 @@ import type {
 } from "@/lib/types";
 
 type Row = Record<string, unknown>;
+type BlogRuntimeEnvironment = StudioOwnerEnvironment & {
+  DB?: D1Database;
+};
 
 const postColumns = `
   id, slug, title, excerpt, body, topic, status, featured, cover_tone,
@@ -17,13 +25,17 @@ const postColumns = `
 
 let initialization: Promise<D1Database | null> | null = null;
 
-async function databaseOrNull(): Promise<D1Database | null> {
+async function runtimeEnvironmentOrNull(): Promise<BlogRuntimeEnvironment | null> {
   try {
     const { env } = await import("cloudflare:workers");
-    return (env.DB as D1Database | undefined) ?? null;
+    return env as BlogRuntimeEnvironment;
   } catch {
     return null;
   }
+}
+
+async function databaseOrNull(): Promise<D1Database | null> {
+  return (await runtimeEnvironmentOrNull())?.DB ?? null;
 }
 
 async function initializeDatabase(): Promise<D1Database | null> {
@@ -228,18 +240,23 @@ export async function getSiteSettings(): Promise<SiteSettings> {
   }
 }
 
-export async function claimOrAuthorizeOwner(userId: string, email: string): Promise<boolean> {
+export async function authorizeConfiguredOwner(userId: string, email: string): Promise<boolean> {
+  const configuredOwner = getConfiguredStudioOwner(await runtimeEnvironmentOrNull());
+  if (!configuredOwner || !isConfiguredStudioOwner({ userId, email }, configuredOwner)) {
+    return false;
+  }
+
   const db = await requireDatabase();
   await db
     .prepare(`UPDATE site_settings
       SET owner_user_id = ?, owner_email = ?, updated_at = ?
-      WHERE id = 1 AND owner_user_id IS NULL`)
-    .bind(userId, email, new Date().toISOString())
+      WHERE id = 1`)
+    .bind(configuredOwner.userId, configuredOwner.email ?? email, new Date().toISOString())
     .run();
   const owner = await db
     .prepare("SELECT owner_user_id FROM site_settings WHERE id = 1")
     .first<{ owner_user_id: string | null }>();
-  return owner?.owner_user_id === userId;
+  return owner?.owner_user_id === configuredOwner.userId;
 }
 
 export async function listStudioPosts(): Promise<BlogPost[]> {

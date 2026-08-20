@@ -39,3 +39,22 @@ test("serves a valid RSS feed", async () => {
   assert.match(xml, /<rss version="2.0">/);
   assert.match(xml, /<item>/);
 });
+
+test("rejects an authenticated studio request when no owner is configured", async () => {
+  const response = await worker.fetch(
+    new Request("http://localhost/api/studio/posts", {
+      headers: {
+        accept: "application/json",
+        "oai-authenticated-user-id": "unconfigured-user",
+        "oai-authenticated-user-email": "visitor@example.com",
+      },
+    }),
+    { ASSETS: { fetch: async () => new Response("Not found", { status: 404 }) } },
+    { waitUntil() {}, passThroughOnException() {} },
+  );
+
+  assert.equal(response.status, 403);
+  assert.deepEqual(await response.json(), {
+    error: "这个写作台只对站点所有者开放。",
+  });
+});
