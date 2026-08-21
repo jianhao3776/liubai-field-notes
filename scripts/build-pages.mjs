@@ -1,11 +1,15 @@
-import { access, copyFile, mkdir, readFile, readdir, rm, writeFile } from "node:fs/promises";
+import { access, cp, mkdir, readFile, readdir, rm, writeFile } from "node:fs/promises";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
+
+import { normalizeVideoEmbed } from "../lib/feishu/embed.mjs";
 
 const root = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "..");
 const outputDirectory = path.join(root, "site-dist");
 const contentDirectory = path.join(root, "content");
 const postsDirectory = path.join(contentDirectory, "posts");
+const feishuPostsDirectory = path.join(contentDirectory, "feishu");
+const feishuManifest = path.join(feishuPostsDirectory, ".manifest.json");
 
 function normalizeBasePath(value) {
   const clean = String(value ?? "").trim().replace(/^\/+|\/+$/g, "");
@@ -76,16 +80,100 @@ function parsePost(source, fileName) {
   return post;
 }
 
-function inlineMarkdown(value) {
-  const tokens = String(value).split(/(\*\*[^*]+\*\*|`[^`]+`)/g).filter(Boolean);
-  return tokens.map((token) => {
-    if (token.startsWith("**") && token.endsWith("**")) return `<strong>${escapeHtml(token.slice(2, -2))}</strong>`;
-    if (token.startsWith("`") && token.endsWith("`")) return `<code>${escapeHtml(token.slice(1, -1))}</code>`;
-    return escapeHtml(token);
-  }).join("");
+function safeLinkUrl(value, sourceFile) {
+  const raw = String(value ?? "").trim();
+  if (raw.startsWith("#")) return raw;
+  if (/^mailto:[^\s<>"']+$/i.test(raw)) return raw;
+  return mediaUrl(raw, sourceFile);
 }
 
-function renderMarkdown(source) {
+function inlineMarkdown(value, sourceFile = "文章") {
+  const source = String(value);
+  const pattern = /(\[[^\]\n]+\]\([^\s)]+\)|\*\*[^*\n]+\*\*|~~[^~\n]+~~|`[^`\n]+`|\*[^*\n]+\*)/g;
+  let cursor = 0;
+  let html = "";
+  for (const match of source.matchAll(pattern)) {
+    html += escapeHtml(source.slice(cursor, match.index));
+    const token = match[0];
+    const link = token.match(/^\[([^\]]+)\]\(([^)]+)\)$/);
+    if (link) {
+      html += `<a href="${escapeHtml(safeLinkUrl(link[2], sourceFile))}" rel="noreferrer">${escapeHtml(link[1])}</a>`;
+    } else if (token.startsWith("**")) {
+      html += `<strong>${escapeHtml(token.slice(2, -2))}</strong>`;
+    } else if (token.startsWith("~~")) {
+      html += `<s>${escapeHtml(token.slice(2, -2))}</s>`;
+    } else if (token.startsWith("`")) {
+      html += `<code>${escapeHtml(token.slice(1, -1))}</code>`;
+    } else {
+      html += `<em>${escapeHtml(token.slice(1, -1))}</em>`;
+    }
+    cursor = match.index + token.length;
+  }
+  return html + escapeHtml(source.slice(cursor));
+}
+
+function mediaUrl(value, sourceFile) {
+  const raw = String(value ?? "").trim();
+  const invalid = (reason) => {
+    throw new Error(`${sourceFile}: 媒体地址“${raw}”${reason}`);
+  };
+
+  if (!raw) invalid("不能为空");
+  const hasControlCharacter = [...raw].some((character) => {
+    const codePoint = character.codePointAt(0);
+    return codePoint <= 31 || codePoint === 127;
+  });
+  if (hasControlCharacter || /[\\<>"']/.test(raw)) invalid("包含不安全字符");
+
+  if (/^https:\/\//i.test(raw)) {
+    let parsed;
+    try {
+      parsed = new URL(raw);
+    } catch {
+      invalid("不是有效的 HTTPS 地址");
+    }
+    if (parsed.protocol !== "https:" || parsed.username || parsed.password) {
+      invalid("必须使用不含账号信息的 HTTPS 地址");
+    }
+    return parsed.href;
+  }
+
+  if (/^(?:[a-z][a-z\d+.-]*:|\/\/)/i.test(raw)) {
+    invalid("只允许站内相对路径或 HTTPS 地址");
+  }
+
+  const relative = raw.replace(/^\/+/, "").replace(/^(?:\.\/)+/, "");
+  const pathname = relative.split(/[?#]/, 1)[0];
+  if (!pathname) invalid("必须包含文件路径");
+
+  for (const segment of pathname.split("/")) {
+    let decoded;
+    try {
+      decoded = decodeURIComponent(segment);
+    } catch {
+      invalid("包含无效的 URL 编码");
+    }
+    if (!decoded || decoded === "." || decoded === ".." || /[\\/]/.test(decoded)) {
+      invalid("不能包含空路径或目录穿越片段");
+    }
+  }
+
+  return routeUrl(relative);
+}
+
+function mediaCaption(value) {
+  return value ? `<figcaption>${escapeHtml(value)}</figcaption>` : "";
+}
+
+function embedUrl(value, sourceFile) {
+  const normalized = normalizeVideoEmbed(value);
+  if (normalized.kind !== "embed") {
+    throw new Error(`${sourceFile}: 不允许嵌入 ${normalized.host || "未知来源"} 的外部内容`);
+  }
+  return normalized.url;
+}
+
+function renderMarkdown(source, sourceFile) {
   const blocks = source.trim().split(/\n\s*\n/g);
   return `<div class="article-prose">${blocks.map((block) => {
     const value = block.trim();
@@ -94,19 +182,37 @@ function renderMarkdown(source) {
       const code = value.replace(/^```[^\n]*\n?/, "").replace(/```$/, "");
       return `<pre><code>${escapeHtml(code)}</code></pre>`;
     }
-    if (value.startsWith("### ")) return `<h3>${inlineMarkdown(value.slice(4))}</h3>`;
-    if (value.startsWith("## ")) return `<h2>${inlineMarkdown(value.slice(3))}</h2>`;
+    const image = value.match(/^!\[([^\]\n]*)\]\(\s*(\S+?)(?:\s+"([^"\n]*)")?\s*\)$/);
+    if (image) {
+      const [, alt, sourceUrl, caption] = image;
+      const safeUrl = mediaUrl(sourceUrl, sourceFile);
+      return `<figure class="article-media article-image"><img src="${escapeHtml(safeUrl)}" alt="${escapeHtml(alt)}" loading="lazy" decoding="async">${mediaCaption(caption)}</figure>`;
+    }
+    const video = value.match(/^@\[video\]\(\s*(\S+?)(?:\s+"([^"\n]*)")?\s*\)$/);
+    if (video) {
+      const [, sourceUrl, caption] = video;
+      const safeUrl = mediaUrl(sourceUrl, sourceFile);
+      return `<figure class="article-media article-video"><video src="${escapeHtml(safeUrl)}" controls preload="metadata" playsinline aria-label="${escapeHtml(caption || "文章视频")}">你的浏览器不支持 HTML 视频。</video>${mediaCaption(caption)}</figure>`;
+    }
+    const embed = value.match(/^@\[embed\]\(\s*(\S+?)(?:\s+"([^"\n]*)")?\s*\)$/);
+    if (embed) {
+      const [, sourceUrl, caption] = embed;
+      const safeUrl = embedUrl(sourceUrl, sourceFile);
+      return `<figure class="article-media article-embed"><iframe src="${escapeHtml(safeUrl)}" title="${escapeHtml(caption || "文章视频")}" loading="lazy" allow="accelerometer; autoplay; clipboard-write; encrypted-media; gyroscope; picture-in-picture; fullscreen" referrerpolicy="strict-origin-when-cross-origin" sandbox="allow-scripts allow-same-origin allow-presentation" allowfullscreen></iframe>${mediaCaption(caption)}</figure>`;
+    }
+    if (value.startsWith("### ")) return `<h3>${inlineMarkdown(value.slice(4), sourceFile)}</h3>`;
+    if (value.startsWith("## ")) return `<h2>${inlineMarkdown(value.slice(3), sourceFile)}</h2>`;
     const lines = value.split("\n");
     if (lines.every((line) => line.startsWith("- "))) {
-      return `<ul>${lines.map((line) => `<li>${inlineMarkdown(line.slice(2))}</li>`).join("")}</ul>`;
+      return `<ul>${lines.map((line) => `<li>${inlineMarkdown(line.slice(2), sourceFile)}</li>`).join("")}</ul>`;
     }
     if (lines.every((line) => /^\d+\.\s/.test(line))) {
-      return `<ol>${lines.map((line) => `<li>${inlineMarkdown(line.replace(/^\d+\.\s/, ""))}</li>`).join("")}</ol>`;
+      return `<ol>${lines.map((line) => `<li>${inlineMarkdown(line.replace(/^\d+\.\s/, ""), sourceFile)}</li>`).join("")}</ol>`;
     }
     if (value.startsWith("> ")) {
-      return `<blockquote>${inlineMarkdown(lines.map((line) => line.replace(/^>\s?/, "")).join(" "))}</blockquote>`;
+      return `<blockquote>${inlineMarkdown(lines.map((line) => line.replace(/^>\s?/, "")).join(" "), sourceFile)}</blockquote>`;
     }
-    return `<p>${inlineMarkdown(value.replace(/\n/g, " "))}</p>`;
+    return `<p>${inlineMarkdown(value.replace(/\n/g, " "), sourceFile)}</p>`;
   }).join("")}</div>`;
 }
 
@@ -305,7 +411,7 @@ function articlePage(settings, post, posts) {
       <div class="article-byline"><span>${formatDate(post.publishedAt)}</span><span>${escapeHtml(post.readingMinutes)} 分钟阅读</span><span>FIELD NOTE / ${escapeHtml(post.id.replace("seed-", "").slice(0, 4).toUpperCase())}</span></div>
     </header>
     <div class="article-opening cover-${escapeHtml(post.coverTone)}" aria-hidden="true"><span>${escapeHtml(post.title.slice(0, 1))}</span><p>${escapeHtml(post.topic)}<br>留白 · FIELD NOTES</p></div>
-    <div class="article-body site-shell"><aside class="article-rail"><span>SHARE</span><a href="mailto:?subject=${encodeURIComponent(post.title)}" aria-label="通过邮件分享">↗</a></aside>${renderMarkdown(post.body)}</div>
+    <div class="article-body site-shell"><aside class="article-rail"><span>SHARE</span><a href="mailto:?subject=${encodeURIComponent(post.title)}" aria-label="通过邮件分享">↗</a></aside>${renderMarkdown(post.body, post.sourceFile)}</div>
   </article>
   ${next}
   ${siteFooter(settings)}
@@ -344,25 +450,27 @@ function studioPage(settings) {
   const repository = process.env.GITHUB_REPOSITORY || settings.githubRepository;
   const branch = process.env.CONTENT_BRANCH || "main";
   const github = `https://github.com/${repository}`;
-  const starter = `---\nid: "note-${new Date().toISOString().slice(0, 10)}"\nslug: "new-note"\ntitle: "新文章"\nexcerpt: "一句话摘要"\ntopic: "日常观察"\nstatus: "published"\nfeatured: false\ncoverTone: "cobalt"\nseoTitle: ""\nseoDescription: ""\npublishedAt: "${new Date().toISOString()}"\nreadingMinutes: 3\n---\n\n从这里开始写。`;
-  const newPostUrl = `${github}/new/${branch}/content/posts?filename=new-note.md&value=${encodeURIComponent(starter)}`;
+  const feishuGuide = `${github}/blob/${branch}/docs/FEISHU_CMS.md`;
+  const workflow = `${github}/actions/workflows/pages.yml`;
   const body = `<main id="main-content" class="static-studio">
   ${siteHeader(settings)}
   <section class="studio-landing site-shell">
-    <div class="studio-intro"><p class="eyebrow"><span></span> GitHub Content Studio</p><h1>写作台，<br><em>现在由你掌握。</em></h1><p>文章以 Markdown 文件保存在 GitHub。在线编辑、历史版本、协作审核和自动发布都在一个地方完成，不依赖额外后台服务。</p>
-      <div class="repo-badge"><span aria-hidden="true">●</span><b>${escapeHtml(repository)}</b><small>main · 自动发布</small></div>
+    <div class="studio-intro"><p class="eyebrow"><span></span> Feishu Content Studio</p><h1>在飞书写，<br><em>由 GitHub 发布。</em></h1><p>多维表格管理文章状态、主题与 SEO；飞书文档负责正文、图片和视频。发布流水线每 15 分钟自动同步，代码和构建记录始终留在 GitHub。</p>
+      <div class="repo-badge"><span aria-hidden="true">●</span><b>飞书 → ${escapeHtml(repository)}</b><small>已发布内容 · 自动校验 · Pages 上线</small></div>
     </div>
     <div class="admin-grid">
-      <a class="admin-card admin-primary" href="${escapeHtml(newPostUrl)}" rel="noreferrer"><span>01 / WRITE</span><h2>新建文章</h2><p>从预填模板开始，在浏览器里完成一篇 Markdown 文章。</p><b aria-hidden="true">↗</b></a>
-      <a class="admin-card" href="${github}/tree/${branch}/content/posts" rel="noreferrer"><span>02 / LIBRARY</span><h2>管理文章</h2><p>编辑、重命名或删除内容；每次变动都有完整历史。</p><b aria-hidden="true">↗</b></a>
-      <a class="admin-card" href="${github}/edit/${branch}/content/site.json" rel="noreferrer"><span>03 / SETTINGS</span><h2>站点设置</h2><p>修改标题、简介、关于文字与联系入口。</p><b aria-hidden="true">↗</b></a>
-      <a class="admin-card" href="${github}/actions" rel="noreferrer"><span>04 / PUBLISH</span><h2>发布状态</h2><p>查看每一次自动构建；绿色勾号表示新内容已上线。</p><b aria-hidden="true">↗</b></a>
+      <a class="admin-card admin-primary" href="https://www.feishu.cn/" rel="noreferrer"><span>01 / WRITE</span><h2>打开飞书</h2><p>从飞书收藏打开文章 Base，管理草稿、正文、图片与视频。</p><b aria-hidden="true">↗</b></a>
+      <a class="admin-card" href="${escapeHtml(feishuGuide)}" rel="noreferrer"><span>02 / CONNECT</span><h2>接入指南</h2><p>按清单创建自建应用、文章 Base 和安全变量。</p><b aria-hidden="true">↗</b></a>
+      <a class="admin-card" href="${escapeHtml(workflow)}" rel="noreferrer"><span>03 / PUBLISH</span><h2>立即同步</h2><p>运行发布工作流；绿色勾号表示飞书内容已经上线。</p><b aria-hidden="true">↗</b></a>
+      <a class="admin-card" href="${github}/edit/${branch}/content/site.json" rel="noreferrer"><span>04 / SITE</span><h2>站点设置</h2><p>修改站名、简介、About 文案和联系入口。</p><b aria-hidden="true">↗</b></a>
+      <a class="admin-card" href="${github}/blob/${branch}/content/feishu.config.json" rel="noreferrer"><span>05 / SCHEMA</span><h2>字段设置</h2><p>查看或调整多维表格的中文字段与内容模型。</p><b aria-hidden="true">↗</b></a>
+      <a class="admin-card" href="${github}/tree/${branch}/content/posts" rel="noreferrer"><span>06 / FALLBACK</span><h2>Markdown 后备</h2><p>尚未启用飞书时，仍可直接在 GitHub 编辑和发布文章。</p><b aria-hidden="true">↗</b></a>
     </div>
   </section>
-  <section class="studio-process"><div class="site-shell"><p class="eyebrow light"><span></span> 从草稿到上线</p><ol class="process-list"><li><b>写</b><span>在 GitHub 新建或编辑 Markdown</span></li><li><b>存</b><span>提交更改，留下清楚的版本记录</span></li><li><b>发</b><span>GitHub Actions 自动构建并发布</span></li></ol><p class="static-note">内容、代码与发布记录都属于同一个 GitHub 仓库。没有数据库锁定，也没有额外 SaaS 账单。</p></div></section>
+  <section class="studio-process"><div class="site-shell"><p class="eyebrow light"><span></span> 从草稿到上线</p><ol class="process-list"><li><b>写</b><span>在飞书文档写正文，直接插入图片或视频</span></li><li><b>管</b><span>在多维表格填写元数据并保持“草稿”</span></li><li><b>发</b><span>改成“已发布”，GitHub Actions 自动上线</span></li></ol><p class="static-note">草稿不会被同步。媒体会复制到当次 Pages 产物，不引用会过期的飞书临时地址；同步失败也不会覆盖上一个成功版本。</p></div></section>
   ${siteFooter(settings)}
 </main>`;
-  return documentTemplate({ title: "写作台", description: "通过 GitHub 管理留白的文章、设置与自动发布。", canonicalPath: "studio/", body });
+  return documentTemplate({ title: "写作台", description: "通过飞书管理留白的文章、图片与视频，由 GitHub 自动发布。", canonicalPath: "studio/", body });
 }
 
 function notFoundPage(settings) {
@@ -399,6 +507,27 @@ async function writeRoute(route, content) {
   await writeFile(destination, content, "utf8");
 }
 
+async function markdownFiles(directory) {
+  try {
+    return (await readdir(directory))
+      .filter((file) => file.endsWith(".md"))
+      .sort()
+      .map((file) => ({ directory, file }));
+  } catch (error) {
+    if (error?.code === "ENOENT") return [];
+    throw error;
+  }
+}
+
+async function fileExists(file) {
+  try {
+    await access(file);
+    return true;
+  } catch {
+    return false;
+  }
+}
+
 async function validateOutput(posts) {
   const expectedFiles = [
     "index.html",
@@ -429,13 +558,29 @@ async function validateOutput(posts) {
         : relative;
       await access(path.join(outputDirectory, target));
     }
+
+    for (const [, src] of html.matchAll(/(?:src|poster)="([^"]+)"/g)) {
+      if (/^https:\/\//i.test(src)) {
+        if (/(?:feishu\.cn|larksuite\.com|tmp_download_url)/i.test(src)) {
+          throw new Error(`${file}: 不得引用飞书临时素材地址`);
+        }
+        continue;
+      }
+      const clean = src.split(/[?#]/, 1)[0];
+      if (!clean.startsWith(`${basePath}/`)) continue;
+      await access(path.join(outputDirectory, clean.slice(basePath.length + 1)));
+    }
   }
 }
 
 async function build() {
   const settings = JSON.parse(await readFile(path.join(contentDirectory, "site.json"), "utf8"));
-  const files = (await readdir(postsDirectory)).filter((file) => file.endsWith(".md")).sort();
-  const posts = (await Promise.all(files.map(async (file) => parsePost(await readFile(path.join(postsDirectory, file), "utf8"), file))))
+  const usingFeishu = await fileExists(feishuManifest);
+  const files = await markdownFiles(usingFeishu ? feishuPostsDirectory : postsDirectory);
+  const posts = (await Promise.all(files.map(async ({ directory, file }) => {
+    const sourceFile = path.relative(root, path.join(directory, file));
+    return parsePost(await readFile(path.join(directory, file), "utf8"), sourceFile);
+  })))
     .filter((post) => post.status === "published")
     .sort((a, b) => new Date(b.publishedAt).getTime() - new Date(a.publishedAt).getTime());
   const duplicateSlugs = posts.filter((post, index) => posts.findIndex((candidate) => candidate.slug === post.slug) !== index);
@@ -451,6 +596,13 @@ async function build() {
 .skip-link:focus { transform: translateY(0); }
 [hidden] { display: none !important; }
 .newsletter-actions { display: flex; align-items: center; gap: 28px; }
+.article-media { margin: 50px 0; }
+.article-media img, .article-media video, .article-media iframe { display: block; width: 100%; border: 1px solid var(--line); background: var(--paper-deep); }
+.article-media img, .article-media video { height: auto; }
+.article-media img { object-fit: cover; }
+.article-media video { max-height: min(78vh, 760px); object-fit: contain; background: var(--ink); }
+.article-media iframe { aspect-ratio: 16 / 9; height: auto; min-height: 320px; background: var(--ink); }
+.article-media figcaption { margin-top: 13px; color: var(--muted); font: 500 11px/1.65 var(--font-mono); letter-spacing: .025em; }
 .static-studio { background: var(--paper); }
 .studio-landing { display: grid; grid-template-columns: .82fr 1.18fr; gap: 92px; padding-block: 92px 112px; }
 .studio-intro { position: sticky; top: 48px; align-self: start; }
@@ -484,10 +636,10 @@ async function build() {
 .not-found > p:not(.eyebrow) { position: relative; margin: 0 0 36px; color: var(--muted); font: 400 16px/1.7 var(--font-serif); }
 .not-found .primary-button { position: relative; }
 @media (max-width: 980px) { .studio-landing { grid-template-columns: 1fr; gap: 58px; } .studio-intro { position: static; } }
-@media (max-width: 680px) { .newsletter-actions { align-items: flex-start; flex-direction: column; gap: 22px; } .admin-grid, .process-list { grid-template-columns: 1fr; } .admin-card { min-height: 245px; } .process-list li + li { padding-left: 0; border-left: 0; border-top: 1px solid rgba(255,255,255,.28); } .studio-landing { padding-block: 64px 80px; } .not-found > strong { display: none; } }
+@media (max-width: 680px) { .newsletter-actions { align-items: flex-start; flex-direction: column; gap: 22px; } .article-media { margin-block: 38px; } .admin-grid, .process-list { grid-template-columns: 1fr; } .admin-card { min-height: 245px; } .process-list li + li { padding-left: 0; border-left: 0; border-top: 1px solid rgba(255,255,255,.28); } .studio-landing { padding-block: 64px 80px; } .not-found > strong { display: none; } }
 `;
   await writeFile(path.join(outputDirectory, "styles.css"), `${sourceCss}\n${staticCss}`, "utf8");
-  await copyFile(path.join(root, "public", "og.png"), path.join(outputDirectory, "og.png"));
+  await cp(path.join(root, "public"), outputDirectory, { recursive: true, force: true });
   await writeFile(path.join(outputDirectory, ".nojekyll"), "", "utf8");
 
   await writeRoute("", homePage(settings, posts));
@@ -502,6 +654,7 @@ async function build() {
   console.log(`Built and validated ${posts.length} posts and 7 route groups in ${path.relative(root, outputDirectory)}/`);
   console.log(`Base path: ${basePath || "/"}`);
   console.log(`Public root: ${publicRoot}`);
+  console.log(`Content source: ${usingFeishu ? "Feishu CMS" : "repository Markdown"}`);
 }
 
 await build();

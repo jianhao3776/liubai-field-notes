@@ -36,6 +36,9 @@ yarn-error.log*
 
 /dist/
 /site-dist/
+/.feishu-sync-*/
+/content/feishu/
+/public/media/feishu/
 /.wrangler/
 /outputs/
 /work/
