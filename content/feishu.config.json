@@ -1,0 +1,22 @@
+{
+  "publishedStatuses": [
+    "已发布",
+    "发布",
+    "published"
+  ],
+  "fields": {
+    "id": ["文章标识", "Post ID", "ID"],
+    "slug": ["Slug", "slug"],
+    "title": ["标题", "Title"],
+    "excerpt": ["摘要", "Excerpt"],
+    "topic": ["主题", "分类", "Topic"],
+    "status": ["状态", "Status"],
+    "document": ["正文文档", "飞书文档", "文档链接", "Content Doc"],
+    "featured": ["精选", "置顶", "Featured"],
+    "coverTone": ["封面色", "Cover Tone"],
+    "publishedAt": ["发布时间", "Published At"],
+    "readingMinutes": ["阅读分钟", "阅读时长", "Reading Minutes"],
+    "seoTitle": ["SEO 标题", "SEO标题", "SEO Title"],
+    "seoDescription": ["SEO 描述", "SEO描述", "SEO Description"]
+  }
+}
